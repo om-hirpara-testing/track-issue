@@ -25,16 +25,16 @@ HEADERS = {
 
 def fetch_html(url: str) -> tuple[str | None, str]:
     try:
-        resp = requests.get(url, headers=HEADERS, timeout=15)
+        resp = requests.get(url, headers=HEADERS, timeout=12)
         if resp.status_code == 200:
             return resp.text, "OK (200)"
         return None, f"HTTP {resp.status_code}"
     except requests.RequestException as exc:
-        return None, str(exc)
+        return None, f"Request error: {type(exc).__name__}"
 
 
 def _clean_name_and_board(raw_name: str) -> tuple[str, str]:
-    text = re.sub(r"\s+", " ", raw_name).strip()
+    text = re.sub(r"\s+", " ", raw_name or "").strip()
     board = "SME" if re.search(r"\bsme\b", text, flags=re.IGNORECASE) else "Mainboard"
 
     cleaned = re.sub(r"\b(?:BSE|NSE)?\s*SME\b", "", text, flags=re.IGNORECASE)
@@ -45,7 +45,7 @@ def _clean_name_and_board(raw_name: str) -> tuple[str, str]:
 
 
 def _normalize_key(name: str) -> str:
-    s = name.lower()
+    s = (name or "").lower()
     s = re.sub(r"\([^)]*\)", " ", s)
     s = re.sub(
         r"\b(limited|ltd|private|pvt|india|ipo|nse|bse|sme|technologies|technology|industries|enterprises)\b",
@@ -57,7 +57,8 @@ def _normalize_key(name: str) -> str:
 
 
 def _parse_gmp_float(gmp_text: str) -> float | None:
-    # Look for percentage inside parentheses e.g. "(4.65%)" or standalone "+19.77%"
+    if not gmp_text:
+        return None
     m_paren = re.search(r"\(\s*([+-]?\d+(?:\.\d+)?)\s*%\s*\)", gmp_text)
     if m_paren:
         return float(m_paren.group(1))
@@ -68,14 +69,14 @@ def _parse_gmp_float(gmp_text: str) -> float | None:
 
 
 def _parse_issue_size(size_cell: str) -> str:
-    val = re.sub(r"\s+", " ", size_cell).strip()
+    val = re.sub(r"\s+", " ", size_cell or "").strip()
     if not val or val in {"-", "—", "N/A", "NA"}:
         return "N/A"
     return val if val.startswith("₹") else f"₹{val}"
 
 
 def _parse_close_date(date_cell: str, reference_date):
-    raw = re.sub(r"\s+", " ", date_cell).strip()
+    raw = re.sub(r"\s+", " ", date_cell or "").strip()
     if not raw or raw in {"-", "—", "N/A", "TBA"}:
         return None
     try:
@@ -121,14 +122,9 @@ def parse_investorgain(html: str, reference_date) -> list[dict[str, Any]]:
 
 
 def extract_secondary_gmp_map(html: str, source_name: str) -> dict[str, dict[str, Any]]:
-    """
-    Extracts {normalized_ipo_name: {"gmp": float | None, "size": str | None, "board": str | None}}
-    from both HTML tables and card-style blocks on IPOWatch, IPOMarket, IPOTrack, and IPOIndex.
-    """
     soup = BeautifulSoup(html, "html.parser")
     extracted: dict[str, dict[str, Any]] = {}
 
-    # 1. Check all <table> rows first
     for table in soup.find_all("table"):
         headers = [th.get_text(" ", strip=True).lower() for th in table.find_all("th")]
         for tr in table.find_all("tr"):
@@ -165,25 +161,20 @@ def extract_secondary_gmp_map(html: str, source_name: str) -> dict[str, dict[str
                     "board": board if "sme" in row_text.lower() else None,
                 }
 
-    # 2. Check card/article/list containers (used by IPOMarket & IPOIndex)
     for block in soup.find_all(["article", "div", "li"]):
         text = block.get_text(" ", strip=True)
-        # Skip huge wrapper divs or tiny labels
-        if not (35 <= len(text) <= 450):
-            continue
-        if "%" not in text:
+        if not (35 <= len(text) <= 450) or "%" not in text:
             continue
 
         gmp_val = _parse_gmp_float(text)
         if gmp_val is None:
             continue
 
-        # Usually the company name sits in the first heading, bold tag, or anchor inside the card
         title_el = block.find(["h2", "h3", "h4", "strong", "a"])
         if not title_el:
             continue
         candidate_name = title_el.get_text(" ", strip=True)
-        if len(candidate_name) < 4 or len(candidate_name) > 70:
+        if not (4 <= len(candidate_name) <= 70):
             continue
 
         clean_name, board = _clean_name_and_board(candidate_name)
@@ -208,7 +199,6 @@ def _names_match(key_a: str, key_b: str) -> bool:
         return False
     if key_a == key_b:
         return True
-    # Match when first two significant words are identical (e.g. "shree balajee tapes...")
     words_a = key_a.split()
     words_b = key_b.split()
     if len(words_a) >= 2 and len(words_b) >= 2 and words_a[:2] == words_b[:2]:
@@ -221,81 +211,86 @@ def _names_match(key_a: str, key_b: str) -> bool:
 def get_next_7_days_ipos(
     start_date: datetime | None = None,
 ) -> tuple[dict[str, list[dict[str, Any]]], list[str]]:
-    today = (start_date or datetime.now()).date()
-    end_date = today + timedelta(days=7)
-
-    sources = [
-        ("InvestorGain", INVESTORGAIN_URL),
-        ("IPOWatch", IPOWATCH_URL),
-        ("IPOMarket", IPOMARKET_URL),
-        ("IPOTrack", IPOTRACK_URL),
-        ("IPOIndex", IPOINDEX_URL),
-    ]
-
     notes: list[str] = []
-    html_results: dict[str, tuple[str | None, str]] = {}
+    try:
+        today = (start_date or datetime.now()).date()
+        end_date = today + timedelta(days=7)
 
-    with ThreadPoolExecutor(max_workers=5) as pool:
-        futures = {name: pool.submit(fetch_html, url) for name, url in sources}
-        for name, fut in futures.items():
-            html_results[name] = fut.result()
+        sources = [
+            ("InvestorGain", INVESTORGAIN_URL),
+            ("IPOWatch", IPOWATCH_URL),
+            ("IPOMarket", IPOMARKET_URL),
+            ("IPOTrack", IPOTRACK_URL),
+            ("IPOIndex", IPOINDEX_URL),
+        ]
 
-    ig_html, ig_status = html_results["InvestorGain"]
-    if not ig_html:
-        notes.append(f"InvestorGain: {ig_status}")
+        html_results: dict[str, tuple[str | None, str]] = {}
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            futures = {name: pool.submit(fetch_html, url) for name, url in sources}
+            for name, fut in futures.items():
+                try:
+                    html_results[name] = fut.result(timeout=15)
+                except Exception as exc:
+                    html_results[name] = (None, f"Worker error: {type(exc).__name__}")
+
+        ig_html, ig_status = html_results.get("InvestorGain", (None, "Missing"))
+        if not ig_html:
+            notes.append(f"InvestorGain: {ig_status}")
+            return {}, notes
+
+        base_rows = parse_investorgain(ig_html, today)
+        notes.append(f"InvestorGain: {len(base_rows)} IPO rows parsed ({ig_status})")
+
+        secondary_maps: dict[str, dict[str, dict[str, Any]]] = {}
+        for name in ["IPOWatch", "IPOMarket", "IPOTrack", "IPOIndex"]:
+            html, status = html_results.get(name, (None, "Missing"))
+            if html:
+                parsed_map = extract_secondary_gmp_map(html, name)
+                secondary_maps[name] = parsed_map
+                notes.append(f"{name}: {len(parsed_map)} IPO entries extracted ({status})")
+            else:
+                notes.append(f"{name}: skipped ({status})")
+
+        deduped: dict[tuple[str, str], dict[str, Any]] = {}
+        for item in base_rows:
+            if not (today <= item["date"] <= end_date):
+                continue
+
+            for sec_name, sec_map in secondary_maps.items():
+                for sec_key, sec_data in sec_map.items():
+                    if _names_match(item["norm_key"], sec_key):
+                        if sec_data.get("gmp") is not None:
+                            item["gmp_samples"][sec_name] = sec_data["gmp"]
+                        if item["issue_size"] == "N/A" and sec_data.get("size"):
+                            item["issue_size"] = sec_data["size"]
+                        if sec_data.get("board") == "SME":
+                            item["board"] = "SME"
+                        break
+
+            samples: dict[str, float] = item.get("gmp_samples") or {}
+            if samples:
+                avg_val = sum(samples.values()) / len(samples)
+                item["gmp_pct"] = f"{avg_val:.2f}%"
+                item["gmp_breakdown"] = ", ".join(f"{k}: {v:.2f}%" for k, v in samples.items())
+                item["source_count"] = len(samples)
+            else:
+                item["gmp_pct"] = "N/A"
+                item["gmp_breakdown"] = "No numeric GMP available"
+                item["source_count"] = 0
+
+            key = (item["date"].isoformat(), item["norm_key"] or item["name"].lower())
+            if key not in deduped:
+                deduped[key] = item
+
+        grouped: dict[str, list[dict[str, Any]]] = {}
+        for item in sorted(deduped.values(), key=lambda x: (x["date"], x["name"])):
+            d_str = item["date"].strftime("%Y-%m-%d (%a)")
+            grouped.setdefault(d_str, []).append(item)
+
+        return grouped, notes
+    except Exception as exc:
+        notes.append(f"Unexpected scraper error: {type(exc).__name__}: {exc}")
         return {}, notes
-
-    base_rows = parse_investorgain(ig_html, today)
-    notes.append(f"InvestorGain: {len(base_rows)} IPO rows parsed ({ig_status})")
-
-    secondary_maps: dict[str, dict[str, dict[str, Any]]] = {}
-    for name in ["IPOWatch", "IPOMarket", "IPOTrack", "IPOIndex"]:
-        html, status = html_results[name]
-        if html:
-            parsed_map = extract_secondary_gmp_map(html, name)
-            secondary_maps[name] = parsed_map
-            notes.append(f"{name}: {len(parsed_map)} IPO entries extracted ({status})")
-        else:
-            notes.append(f"{name}: skipped ({status})")
-
-    deduped: dict[tuple[str, str], dict[str, Any]] = {}
-    for item in base_rows:
-        if not (today <= item["date"] <= end_date):
-            continue
-
-        # Merge GMP % and missing issue size from secondary sources
-        for sec_name, sec_map in secondary_maps.items():
-            for sec_key, sec_data in sec_map.items():
-                if _names_match(item["norm_key"], sec_key):
-                    if sec_data.get("gmp") is not None:
-                        item["gmp_samples"][sec_name] = sec_data["gmp"]
-                    if item["issue_size"] == "N/A" and sec_data.get("size"):
-                        item["issue_size"] = sec_data["size"]
-                    if sec_data.get("board") == "SME":
-                        item["board"] = "SME"
-                    break
-
-        samples: dict[str, float] = item["gmp_samples"]
-        if samples:
-            avg_val = sum(samples.values()) / len(samples)
-            item["gmp_pct"] = f"{avg_val:.2f}%"
-            item["gmp_breakdown"] = ", ".join(f"{k}: {v:.2f}%" for k, v in samples.items())
-            item["source_count"] = len(samples)
-        else:
-            item["gmp_pct"] = "N/A"
-            item["gmp_breakdown"] = "No numeric GMP available"
-            item["source_count"] = 0
-
-        key = (item["date"].isoformat(), item["norm_key"] or item["name"].lower())
-        if key not in deduped:
-            deduped[key] = item
-
-    grouped: dict[str, list[dict[str, Any]]] = {}
-    for item in sorted(deduped.values(), key=lambda x: (x["date"], x["name"])):
-        d_str = item["date"].strftime("%Y-%m-%d (%a)")
-        grouped.setdefault(d_str, []).append(item)
-
-    return grouped, notes
 
 
 def format_vertical_text(grouped: dict[str, list[dict[str, Any]]]) -> str:
@@ -305,7 +300,7 @@ def format_vertical_text(grouped: dict[str, list[dict[str, Any]]]) -> str:
     for date_label, items in grouped.items():
         lines = [f"Close Date: {date_label}"]
         for it in items:
-            avg_tag = f" (avg of {it['source_count']})" if it["source_count"] > 1 else ""
+            avg_tag = f" (avg of {it['source_count']})" if it.get("source_count", 0) > 1 else ""
             lines.append(
                 f"  - {it['name']} ({it['board']}) | Size: {it['issue_size']} | GMP: {it['gmp_pct']}{avg_tag}"
             )
