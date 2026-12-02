@@ -39,7 +39,12 @@ if st.button("Refresh Now"):
 
 @st.cache_data(ttl=900)
 def load_data():
-    return get_next_7_days_ipos()
+    result = get_next_7_days_ipos()
+    if isinstance(result, tuple) and len(result) == 2:
+        grouped_data, notes_data = result
+        if isinstance(grouped_data, dict) and isinstance(notes_data, list):
+            return grouped_data, notes_data
+    return {}, ["Cache reset required or unexpected return format."]
 
 
 grouped, notes = load_data()
@@ -50,7 +55,7 @@ with st.expander("Scraper Status & Source Counts"):
 
 filtered: dict[str, list[dict]] = {}
 for d_label, items in grouped.items():
-    kept = [i for i in items if board_filter == "All" or i["board"] == board_filter]
+    kept = [i for i in items if board_filter == "All" or i.get("board") == board_filter]
     if kept:
         filtered[d_label] = kept
 
@@ -62,30 +67,31 @@ else:
     for idx, (d_label, items) in enumerate(date_groups):
         st.markdown(f"### Close Date: {d_label}")
         for it in items:
-            if it["source_count"] > 1:
+            src_count = it.get("source_count", 0)
+            breakdown = it.get("gmp_breakdown", "")
+            if src_count > 1:
                 avg_line = (
                     f'<span class="ipo-avg-line">'
-                    f'(avg of {it["source_count"]} sites: {it["gmp_breakdown"]})'
+                    f"(avg of {src_count} sites: {breakdown})"
                     f"</span>"
                 )
-            elif it["source_count"] == 1:
-                avg_line = f'<span class="ipo-avg-line">({it["gmp_breakdown"]})</span>'
+            elif src_count == 1:
+                avg_line = f'<span class="ipo-avg-line">({breakdown})</span>'
             else:
                 avg_line = ""
 
             st.markdown(
                 f'<div class="ipo-item">'
-                f'<span class="ipo-part">• <strong>{it["name"]}</strong> ({it["board"]})</span>'
+                f'<span class="ipo-part">• <strong>{it.get("name", "N/A")}</strong> ({it.get("board", "Mainboard")})</span>'
                 f'<span class="ipo-part">|</span>'
-                f'<span class="ipo-part">Size: <strong>{it["issue_size"]}</strong></span>'
+                f'<span class="ipo-part">Size: <strong>{it.get("issue_size", "N/A")}</strong></span>'
                 f'<span class="ipo-part">|</span>'
-                f'<span class="ipo-part">GMP: <strong>{it["gmp_pct"]}</strong></span>'
+                f'<span class="ipo-part">GMP: <strong>{it.get("gmp_pct", "N/A")}</strong></span>'
                 f"{avg_line}"
                 f"</div>",
                 unsafe_allow_html=True,
             )
 
-        # Extra spacing and divider between dates
         if idx < len(date_groups) - 1:
             st.markdown("<br>", unsafe_allow_html=True)
             st.divider()
